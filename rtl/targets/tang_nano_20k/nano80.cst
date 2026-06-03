@@ -1,0 +1,237 @@
+// nano80 — Tang Nano 20k pin constraints.
+//
+// Bank-aware pin allocation (2026-05-29 reallocation):
+//
+//   The Tang Nano 20k's HDMI socket is wired to FPGA pins 33–40 (TMDS)
+//   and 52–53 (EDID DDC). Those pins land in IO banks 5 (TMDS clock —
+//   highest-frequency aggressor at the bank-VCCIO level), 4 (TMDS data),
+//   and 3 (EDID I²C — slow, quiet). Any signal that needs *reliable
+//   idle state* or *clean input sampling* must live in a bank without
+//   HDMI signals, because Gowin I/O banks share the VCCIO rail and
+//   pad-bias circuitry; the TMDS clock in bank 5 induces enough
+//   bank-level supply noise to overwhelm a 50 kΩ internal pull when
+//   a real monitor is loading the line.
+//
+//   Allocation policy:
+//     * USB D+/D- and the cassette comparator input  → bank 1 (clean)
+//     * M1 keyboard column INPUTs                    → banks 3 + 1
+//     * Drive-side OUTPUTs (M1 rows, KYBD_N, motor)  → wherever (banks
+//       4/5 are fine because the FPGA sets the line state)
+//
+// Naming conventions:
+//   - IO_LOC "<port>" <FPGA_PIN>;
+//   - IO_PORT "<port>" PULL_MODE=...; (must be on its own line —
+//     apicula's CST parser silently drops the attribute if IO_PORT
+//     keywords are on the same line as IO_LOC)
+
+// --------------------------- Clocks ----------------------------------
+IO_LOC  "clk_27m"        4;     // PIN4 (SYS_CLK)
+IO_PORT "clk_27m"        IO_TYPE=LVCMOS33;
+
+// --------------------------- Reset & buttons -------------------------
+// On-board push-buttons. Active-HIGH on this board (switch-to-VCC),
+// so we use PULL_MODE=DOWN per the Sipeed reference HDMI CST. The
+// case-mounted external RESET / OSD buttons wire in PARALLEL to S1/S2
+// (each external switch shorts the same FPGA pin to VCC), so no
+// extra FPGA pin is consumed.
+IO_LOC  "btn_s1"         88;    // PIN88, KEY_S1 — TRS-80 reset
+IO_PORT "btn_s1"         IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC  "btn_s2"         87;    // PIN87, KEY_S2 — OSD trigger
+IO_PORT "btn_s2"         IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+
+// --------------------------- HDMI (LVDS TMDS) ------------------------
+// On-board HDMI connector. Verified against Sipeed reference
+// (sipeed/TangNano-20K-example, hdmi/src/hdmi.cst) — these are the
+// pins physically wired to the HDMI socket on the Tang Nano 20k.
+// Each pair drives an explicit TLVDS_OBUF in nano80_tn20k.vhd; both
+// the P and N halves are constrained because nextpnr-himbaechel does
+// not auto-infer the differential buffer from IO_TYPE=LVDS25 alone.
+IO_LOC  "hdmi_clk_p"     33;        // TMDS_CLK_P  — bank 5
+IO_PORT "hdmi_clk_p"     IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "hdmi_clk_n"     34;        // TMDS_CLK_N  — bank 5
+IO_PORT "hdmi_clk_n"     IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "hdmi_d0_p"      35;        // TX0_P (B)   — bank 4
+IO_PORT "hdmi_d0_p"      IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "hdmi_d0_n"      36;        // TX0_N       — bank 4
+IO_PORT "hdmi_d0_n"      IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "hdmi_d1_p"      37;        // TX1_P (G)   — bank 4
+IO_PORT "hdmi_d1_p"      IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "hdmi_d1_n"      38;        // TX1_N       — bank 4
+IO_PORT "hdmi_d1_n"      IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "hdmi_d2_p"      39;        // TX2_P (R)   — bank 4
+IO_PORT "hdmi_d2_p"      IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "hdmi_d2_n"      40;        // TX2_N       — bank 4
+IO_PORT "hdmi_d2_n"      IO_TYPE=LVDS25 PULL_MODE=NONE DRIVE=3.5;
+
+// --------------------------- USB-A keyboard host ---------------------
+// J5.2 (D-) and J5.3 (D+). Bank 1 (top of chip), isolated from HDMI's
+// bank 5 (TMDS clock) — verified clean idle state on PIN74/PIN75.
+//
+// Previous allocation J5.10/J5.11 = PIN25/PIN26 (IOB6A/B, bank 5,
+// labelled LCD_HS/VS in the Sipeed pin diagram) caused HDMI TMDS
+// clock activity to couple into D+ via bank-VCCIO noise and float the
+// idle line high enough to trigger a false device-attach. Moving to
+// PIN74/PIN75 in bank 1 eliminates that coupling. R3/R4 = 15 kΩ
+// host pull-downs on the usb_breakout PCB now do their job; no
+// internal PULL_MODE=DOWN needed.
+//
+// Power for the breakout's VBUS still comes from J6.1 separately;
+// GND can come from J5 or J6.
+IO_LOC  "usb_dn"         74;    // PIN74, J5.2 — D-  (bank 1)
+IO_PORT "usb_dn"         IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "usb_dp"         75;    // PIN75, J5.3 — D+  (bank 1)
+IO_PORT "usb_dp"         IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+// --------------------------- Audio amp shutdown ----------------------
+// PIN51 holds the on-board MAX98357A in shutdown so the I²S pins
+// repurposed for the M1 keyboard COL inputs don't drive audio. The
+// I²S receiver on the amp is high-Z while SD_N=0, so 74LVC245
+// translated 5 V column reads on PIN54/55/56 don't fight anything.
+IO_LOC  "amp_sd_n"       51;    // PIN51, PA_EN (bank 3)
+IO_PORT "amp_sd_n"       IO_TYPE=LVCMOS33 DRIVE=8;
+
+// --------------------------- Health heartbeat LED --------------------
+// LED0 (active-high). Blinks at ~1.1 Hz when the FPGA is alive and the
+// PLL is locked; dark otherwise. First visual diagnostic on the board.
+IO_LOC  "led_heartbeat"  15;    // PIN15, LED0 (bank 6)
+IO_PORT "led_heartbeat"  IO_TYPE=LVCMOS33 DRIVE=8;
+
+// ===================================================================
+// REAL TRS-80 MODEL 1 KEYBOARD — 17 signals through motherboard
+// level shifters (74AHCT245 for ROW outputs, 74LVC245 for COL inputs,
+// matching the active-5V signalling of an unmodified M1 keyboard).
+// FPGA-side stays LVCMOS33 at 3.3 V. See [[reference_trs80_m1_keyboard]].
+// ===================================================================
+//
+// COL inputs (8) — kept in clean banks (bank 3 EDID-only and bank 1):
+//
+//   col[0] PIN56 IOR36A bank 3   J6.7   (was I2S_BCLK)
+//   col[1] PIN54 IOR38A bank 3   J6.8   (was I2S_DIN)
+//   col[2] PIN48 IOR49B bank 3   J6.10  (was LCD_DE)
+//   col[3] PIN55 IOR36B bank 3   J6.11  (was I2S_LRCK)
+//   col[4] PIN49 IOR49A bank 3   J6.12  (was LCD_BL)
+//   col[5] PIN76 IOT30B bank 1   J6.3   (no on-board function)
+//   col[6] PIN73 IOT40A bank 1   J5.1   (no on-board function)
+//   col[7] PIN77 IOT30A bank 1   J5.5   (no on-board function; alt GCLKT_1)
+//
+// ROW outputs (8) — drive-direction, dirty bank (5) is fine:
+//
+//   row[0] PIN27 IOB8A  bank 5   J5.8   (was LCD_B7 label)
+//   row[1] PIN28 IOB8B  bank 5   J5.9   (was LCD_B6)
+//   row[2] PIN25 IOB6A  bank 5   J5.10  (was LCD_HS — formerly USB D-)
+//   row[3] PIN26 IOB6B  bank 5   J5.11  (was LCD_VS — formerly USB D+)
+//   row[4] PIN29 IOB14A bank 5   J5.12  (was LCD_B5)
+//   row[5] PIN30 IOB14B bank 5   J5.13  (was LCD_B4)
+//   row[6] PIN31 IOB18A bank 5   J5.14  (was LCD_B3)
+//   row[7] PIN42 IOB42B bank 4   J6.5   (was LCD_R3)
+//
+// KYBD_N (active-LOW chip-select output to the keyboard board):
+//
+//   kybd_n PIN41 IOB43A bank 4   J6.6   (was LCD_R4)
+//
+IO_LOC  "m1kbd_col[0]"   56;    // J6.7
+IO_PORT "m1kbd_col[0]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "m1kbd_col[1]"   54;    // J6.8
+IO_PORT "m1kbd_col[1]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "m1kbd_col[2]"   48;    // J6.10
+IO_PORT "m1kbd_col[2]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "m1kbd_col[3]"   55;    // J6.11
+IO_PORT "m1kbd_col[3]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "m1kbd_col[4]"   49;    // J6.12
+IO_PORT "m1kbd_col[4]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "m1kbd_col[5]"   76;    // J6.3
+IO_PORT "m1kbd_col[5]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "m1kbd_col[6]"   73;    // J5.1
+IO_PORT "m1kbd_col[6]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "m1kbd_col[7]"   77;    // J5.5
+IO_PORT "m1kbd_col[7]"   IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+IO_LOC  "m1kbd_row[0]"   27;    // J5.8
+IO_PORT "m1kbd_row[0]"   IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "m1kbd_row[1]"   28;    // J5.9
+IO_PORT "m1kbd_row[1]"   IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "m1kbd_row[2]"   25;    // J5.10
+IO_PORT "m1kbd_row[2]"   IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "m1kbd_row[3]"   26;    // J5.11
+IO_PORT "m1kbd_row[3]"   IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "m1kbd_row[4]"   29;    // J5.12
+IO_PORT "m1kbd_row[4]"   IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "m1kbd_row[5]"   30;    // J5.13
+IO_PORT "m1kbd_row[5]"   IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "m1kbd_row[6]"   31;    // J5.14
+IO_PORT "m1kbd_row[6]"   IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "m1kbd_row[7]"   42;    // J6.5
+IO_PORT "m1kbd_row[7]"   IO_TYPE=LVCMOS33 DRIVE=8;
+
+// Active-LOW keyboard chip-select. Idle drive is '1' (deasserted);
+// scanner pulses '0' during the read window.
+IO_LOC  "m1kbd_kybd_n"   41;    // J6.6
+IO_PORT "m1kbd_kybd_n"   IO_TYPE=LVCMOS33 DRIVE=8;
+
+// ===================================================================
+// SD CARD — 4-wire SPI mode (Phase D and later).
+// ===================================================================
+// PIN80..PIN85 go directly to the on-board microSD socket. SD cards
+// boot in 1-bit SD mode after reset but accept the SPI-mode protocol
+// once we hold CS low and clock in CMD0 — see firmware/sd.c.
+//
+// Pin mapping (SD socket signal → SD SPI role → top-level port):
+//   PIN80  DAT2  unused in SPI mode      (left unconnected)
+//   PIN81  DAT3  CS    (active-LOW)      sd_cs_n
+//   PIN82  CMD   MOSI                    sd_mosi
+//   PIN83  CLK   SCLK                    sd_sclk
+//   PIN84  DAT0  MISO  (open-drain input) sd_miso
+//   PIN85  DAT1  unused in SPI mode      (left unconnected)
+//
+// SD card spec mandates pull-ups on CS and DAT0; the Tang Nano 20k
+// schematic shows on-board 10 kΩ pull-ups on all DAT lines and CMD,
+// so MISO pulls high when the slave is tri-stated. No internal
+// pull-mode tweaks needed.
+IO_LOC  "sd_cs_n"        81;    // PIN81, DAT3 — SD CS_n
+IO_PORT "sd_cs_n"        IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "sd_mosi"        82;    // PIN82, CMD  — SD MOSI
+IO_PORT "sd_mosi"        IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "sd_sclk"        83;    // PIN83, CLK  — SD SCLK
+IO_PORT "sd_sclk"        IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "sd_miso"        84;    // PIN84, DAT0 — SD MISO (input)
+IO_PORT "sd_miso"        IO_TYPE=LVCMOS33;
+
+// ===================================================================
+// STATUS LEDS (bank 6 — clean, no HDMI in this bank)
+//   LED0 used as heartbeat (PIN15, defined above).
+//   LED1 used as USB enumeration OK indicator.
+//   LED2..5 driven by the Phase C firmware via the GPIO mmio register
+//   (0x00010000). LED2 = bit 2 (boot stub done, sticky). LED3 = bit 3
+//   (main() in SDRAM reached, sticky). LED4 = bit 0 (cycle). LED5 =
+//   bit 1 (cycle). See nano80_tn20k.vhd for wiring.
+// ===================================================================
+IO_LOC  "led_usb_ok"     16;    // PIN16, LED1 (active-LOW)
+IO_PORT "led_usb_ok"     IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "led_gpio_2"     17;    // PIN17, LED2 — firmware GPIO[2] (boot done)
+IO_PORT "led_gpio_2"     IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "led_gpio_3"     18;    // PIN18, LED3 — firmware GPIO[3] (main() reached)
+IO_PORT "led_gpio_3"     IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "led_gpio_0"     19;    // PIN19, LED4 — firmware GPIO[0] (blink)
+IO_PORT "led_gpio_0"     IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "led_gpio_1"     20;    // PIN20, LED5 — firmware GPIO[1] (blink)
+IO_PORT "led_gpio_1"     IO_TYPE=LVCMOS33 DRIVE=8;
+
+// ===================================================================
+// CASSETTE I/O — motherboard analog block (bank 1 / bank 0, clean)
+// ===================================================================
+// cas_pwm_out  : 1-bit ΔΣ PWM driving the motherboard's 2-pole RC LPF
+//                → 10 µF coupling cap → 3.5 mm line-out jack
+// cas_in_n     : open-collector output of LM393 comparator (3.5 mm
+//                line-in via AC-couple + bias to 1.65 V); pull-up
+//                provided externally on the motherboard. Active-LOW
+//                when input is above threshold. Input — kept in
+//                bank 1 to avoid HDMI coupling making the LM393
+//                appear to toggle.
+// cas_motor_en : drives the G3VM-21LR photo-MOSFET SSR LED via
+//                current-limit R, switching the 2.5 mm motor jack
+IO_LOC  "cas_pwm_out"    72;    // PIN72, J6.16 (bank 1)
+IO_PORT "cas_pwm_out"    IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC  "cas_in_n"       71;    // PIN71, J6.17 (bank 1)
+IO_PORT "cas_in_n"       IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "cas_motor_en"   86;    // PIN86, J6.13 (bank 0)
+IO_PORT "cas_motor_en"   IO_TYPE=LVCMOS33 DRIVE=8;
