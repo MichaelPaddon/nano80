@@ -23,6 +23,7 @@
 #include "ff.h"
 #include "osd_menu.h"
 #include "osd_cfg.h"
+#include "fdc.h"
 
 /* main.c hands us the deck mounter so the menu doesn't need to know
  * how the FILE* lifecycle is structured. main_deck_name() returns the
@@ -30,6 +31,9 @@
  * truth, independent of the config cache. */
 extern int main_mount_deck(int deck, const char *path);
 extern const char *main_deck_name(int deck);
+/* Floppy drives 0..3 (the OSD numbers them the same as DOS). */
+extern int main_mount_floppy(int drive, const char *path);
+extern const char *main_floppy_name(int drive);
 
 /* OSD overlay registers. */
 #define OSD_TEXT_BASE    ((volatile unsigned char *) 0x00040000)
@@ -63,6 +67,12 @@ static unsigned char row_of(unsigned int lo, unsigned int hi, int r)
 /* Bit helpers. */
 #define BIT(v, n)   (((v) >> (n)) & 1u)
 
+/* Place a large, OSD-only buffer in SDRAM scratch rather than BRAM
+ * (Lever A — see firmware/boot/link.ld .sdram_bss). Frees BRAM for the
+ * stack. Only valid for data written before it is read and never
+ * touched on the cassette/disk streaming hot path. */
+#define SDRAM_SCRATCH  __attribute__((section(".sdram_bss")))
+
 #define OSD_COLS    72
 #define OSD_ROWS    24
 
@@ -75,12 +85,13 @@ static unsigned char row_of(unsigned int lo, unsigned int hi, int r)
 #define FOOT_HINT    22
 #define FOOT_STATUS  23
 
-/* Max directory entries cached per dir. Sized to fit the entries[]
- * array in BRAM alongside the OSD edit buffers and FATFS workspace.
- * 128 × 24 B = 3 KB. Driven down from 192 to free stack room — the
- * boot-ROM stack lives at the top of BRAM and was getting squeezed
- * to ~664 bytes, which the commit_create / read_dir → FatFs path
- * overran (file listing disappeared after deck mount). */
+/* Max directory entries cached per dir. The entries[] array now lives
+ * in SDRAM scratch (SDRAM_SCRATCH below), not BRAM, so it no longer
+ * competes with the boot-ROM stack — this cap is just a chosen limit
+ * (128 × 24 B = 3 KB of SDRAM) and can be raised freely if needed.
+ * It was historically driven down to 128 to stop the read_dir → FatFs
+ * path overrunning the tiny BRAM stack (file listing vanished after a
+ * deck mount); that pressure is gone now. */
 #define MAX_ENTRIES  128
 
 #define PATH_MAX     128
@@ -104,10 +115,13 @@ typedef enum {
     ST_BROWSE = 0,
     ST_RENAME,
     ST_CREATE,
-    ST_SETTINGS
+    ST_COPY,                 /* edit box: destination name for a copy */
+    ST_NEWDISK,              /* create-blank-disk: pick a format, confirm */
+    ST_SETTINGS,
+    ST_CONFIRM_DELETE        /* delete awaiting (ENT)/(BRK), like resets */
 } menu_state_t;
 
-static entry_t entries[MAX_ENTRIES];
+static entry_t entries[MAX_ENTRIES] SDRAM_SCRATCH;
 static int     entry_count;
 static int     sel_idx;         /* index into entries[], 0..entry_count-1 */
 static int     view_top;        /* index of the row shown at LIST_TOP */
@@ -144,9 +158,30 @@ static int           edit_pos;
 /* Original filename being renamed (for f_rename's old-path arg). */
 static char          rename_src[PATH_MAX];
 
+/* Source path of a copy in progress (ST_COPY); the edit box holds the
+ * destination basename. */
+static char          copy_src[PATH_MAX];
+
+/* Create-blank-disk (ST_NEWDISK): selected format index into nd_fmts[]. */
+static int           nd_sel;
+static const struct { int fmt; const char *name; } nd_fmts[] = {
+    { FDC_FMT_JV1, "JV1" },
+    { FDC_FMT_JV3, "JV3" },
+    { FDC_FMT_DMK, "DMK" }
+};
+#define ND_COUNT  3
+#define ND_TRACKS 40
+
+/* Pending file deletion (ST_CONFIRM_DELETE): the absolute path handed to
+ * f_unlink, plus the basename shown in the confirmation prompt. */
+static char          delete_path[PATH_MAX];
+static char          delete_name[14];
+
 /* Forward decl — implementation lives further down with the other
  * edit-box helpers. */
 static void paint_edit_box(const char *prompt);
+static void paint_delete_confirm(void);
+static void paint_newdisk(void);
 static void paint_settings_page(void);
 static int  u32_to_dec(unsigned int v, char *buf);
 
@@ -310,38 +345,91 @@ static void path_pop(void)
 
 /* ----------------- directory walk ----------------- */
 
-static int ends_with_cas(const char *name);  /* fwd */
+static int ends_with_cas(const char *name);     /* fwd */
+static int ends_with_floppy(const char *name);  /* fwd */
 
 /* Static scratch buffers shared by all read_dir / detect_cas_format
  * invocations. Keeping them out of the stack avoids overflowing the
  * tight ~1 KB of BRAM stack the firmware has left. */
-static unsigned char cas_scan_buf[320];
+static unsigned char cas_scan_buf[320] SDRAM_SCRATCH;
 static FIL           cas_scan_fp;
+/* Second handle for file copy: cas_scan_fp is the source, this the
+ * destination. Copy runs from the edit box (OSD open), never overlapping
+ * read_dir's use of cas_scan_fp. */
+static FIL           copy_dst_fp;
 
-/* Identify the payload of a .CAS file. Convention: leader is up to
- * ~256 bytes of 0x00, then sync 0xA5, then marker byte (0xD3 = BASIC,
- * 0x55 = SYSTEM). */
+/* Upper bound on how much leader we'll wade through looking for the
+ * sync byte. Some dump tools emit very long 0x00 leaders; the old
+ * single-320-byte read mis-tagged perfectly loadable tapes as ?CAS. */
+#define CAS_SCAN_MAX  8192
+
+static cas_format_t marker_to_fmt(unsigned char m)
+{
+    switch (m) {
+        case 0xD3u: return CAS_FMT_BASIC;   /* CSAVE BASIC */
+        case 0x55u: return CAS_FMT_SYSTEM;  /* SYSTEM tape */
+        default:    return CAS_FMT_UNKNOWN;
+    }
+}
+
+/* Identify the payload of a .CAS file. Convention: a leader of 0x00
+ * bytes (occasionally long), then sync 0xA5, then a marker byte
+ * (0xD3 = BASIC, 0x55 = SYSTEM). We scan in chunks past the leader so
+ * a long run of zeros doesn't defeat detection — the real loader just
+ * waits for the sync, so we must too. */
 static cas_format_t detect_cas_format(const char *path)
 {
-    UINT  br;
-    int   i;
+    UINT br;
+    int  i;
+    int  scanned     = 0;
+    int  marker_next = 0;          /* sync ended a chunk; marker leads next */
     cas_format_t result = CAS_FMT_UNKNOWN;
+
     if (f_open(&cas_scan_fp, path, FA_READ) != FR_OK) return CAS_FMT_UNKNOWN;
-    if (f_read(&cas_scan_fp, cas_scan_buf, sizeof cas_scan_buf, &br) == FR_OK) {
-        for (i = 0; i + 1 < (int) br; i++) {
-            if (cas_scan_buf[i] != 0x00u) {
-                if (cas_scan_buf[i] != 0xA5u) break;     /* not a sync byte */
-                switch (cas_scan_buf[i + 1]) {
-                    case 0xD3u: result = CAS_FMT_BASIC;  break;
-                    case 0x55u: result = CAS_FMT_SYSTEM; break;
-                    default:    result = CAS_FMT_UNKNOWN;
-                }
-                break;
-            }
+
+    while (scanned < CAS_SCAN_MAX) {
+        if (f_read(&cas_scan_fp, cas_scan_buf, sizeof cas_scan_buf, &br) != FR_OK
+            || br == 0) {
+            break;
         }
+        scanned += (int) br;
+
+        if (marker_next) {                       /* sync was last byte prior */
+            result = marker_to_fmt(cas_scan_buf[0]);
+            break;
+        }
+
+        for (i = 0; i < (int) br; i++) {
+            if (cas_scan_buf[i] == 0x00u) continue;       /* still leader */
+            if (cas_scan_buf[i] != 0xA5u) break;          /* junk -> UNKNOWN */
+            if (i + 1 < (int) br) {
+                result = marker_to_fmt(cas_scan_buf[i + 1]);
+            } else {
+                marker_next = 1;                          /* read one more chunk */
+            }
+            break;
+        }
+
+        /* Keep looping only while the whole chunk was 0x00 leader; once
+         * a non-zero byte is seen we've either decided or queued the
+         * marker for the next read. */
+        if (i < (int) br && !marker_next) break;
     }
+
     (void) f_close(&cas_scan_fp);
     return result;
+}
+
+/* Classify a disk image (JV1/JV3/DMK) for the browser type column.
+ * Opens the file with the shared scan handle and runs the same
+ * header detection the FDC mount path uses. Returns FDC_FMT_*. */
+static int detect_disk_format(const char *path)
+{
+    int fmt;
+    if (f_open(&cas_scan_fp, path, FA_READ) != FR_OK) return FDC_FMT_NONE;
+    fmt = fdc_detect(&cas_scan_fp);
+    (void) f_close(&cas_scan_fp);
+    return fmt;
 }
 
 static void read_dir(void)
@@ -373,7 +461,12 @@ static void read_dir(void)
         entries[entry_count].attr = fno.fattrib;
         entries[entry_count].size = (unsigned int) fno.fsize;
         entries[entry_count].fmt  = CAS_FMT_NONE;
-        if ((fno.fattrib & AM_DIR) == 0 && ends_with_cas(fno.fname)) {
+        /* For .CAS and disk images, classify the file for the type
+         * column. Both need the cwd-relative path built first; the
+         * fmt byte holds a cas_format_t for tapes or an FDC_FMT_* for
+         * disks (paint_list disambiguates by extension). */
+        if ((fno.fattrib & AM_DIR) == 0 &&
+            (ends_with_cas(fno.fname) || ends_with_floppy(fno.fname))) {
             int n = 0;
             int k = str_len(cwd);
             int j = 0;
@@ -381,7 +474,10 @@ static void read_dir(void)
             if (n > 0 && path[n - 1] != '/' && n < (int)(sizeof path) - 1) path[n++] = '/';
             while (n < (int)(sizeof path) - 1 && fno.fname[j]) path[n++] = fno.fname[j++];
             path[n] = '\0';
-            entries[entry_count].fmt = (unsigned char) detect_cas_format(path);
+            if (ends_with_cas(fno.fname))
+                entries[entry_count].fmt = (unsigned char) detect_cas_format(path);
+            else
+                entries[entry_count].fmt = (unsigned char) detect_disk_format(path);
         }
         entry_count++;
     }
@@ -427,15 +523,58 @@ static void paint_breadcrumb(void)
     osd_putn(7, BREAD_ROW, cwd, OSD_COLS - 8);
 }
 
-static void paint_footer_hint(int on_cas)
+/* What the current selection affords — drives the footer hint so we
+ * never advertise an action that does nothing on the highlighted row.
+ * [..] and directories "open"; .cas files mount/eject; other files
+ * have neither. Global actions ([N] new, [S] settings) always show. */
+typedef enum {
+    SEL_NONE = 0,   /* empty list */
+    SEL_DIR,        /* directory or [..] — ENTER opens it */
+    SEL_FILE,       /* plain file — ENTER is a no-op, so don't offer it */
+    SEL_CAS,        /* .cas file — mountable to a cassette deck */
+    SEL_FLOPPY      /* disk image — mountable to a floppy drive */
+} sel_kind_t;
+
+static int ends_with_floppy(const char *name);   /* fwd */
+
+static sel_kind_t selection_kind(void)
+{
+    const entry_t *e;
+    if (ui_count() == 0) return SEL_NONE;
+    if (ui_is_up_entry(sel_idx)) return SEL_DIR;     /* [..] opens */
+    e = ui_entry(sel_idx);
+    if (!e) return SEL_NONE;
+    if ((e->attr & AM_DIR) != 0) return SEL_DIR;
+    if (ends_with_cas(e->name)) return SEL_CAS;
+    if (ends_with_floppy(e->name)) return SEL_FLOPPY;
+    return SEL_FILE;
+}
+
+static void paint_footer_hint(sel_kind_t kind)
 {
     osd_fill_row(FOOT_HINT, ' ');
-    if (on_cas) {
+    switch (kind) {
+    case SEL_DIR:
         osd_puts(0, FOOT_HINT,
-                 " [1]/[2] mount  [R] rename  [W] toggle R/O  [S] settings");
-    } else {
+                 " (ENT) open  (N)ew  (B)lank disk  (S)ettings");
+        break;
+    case SEL_CAS:
         osd_puts(0, FOOT_HINT,
-                 " arrows  [ENT] open  [R] rename  [N] new  [S] settings");
+                 " (1)/(2) mount  (R)ename  (C)opy  (D)elete  (W) R/O  (N)ew  (S)ettings");
+        break;
+    case SEL_FLOPPY:
+        osd_puts(0, FOOT_HINT,
+                 " (0)-(3) mount  (R)ename  (C)opy  (D)elete  (W) R/O  (N)ew  (S)ettings");
+        break;
+    case SEL_FILE:
+        osd_puts(0, FOOT_HINT,
+                 " (R)ename  (C)opy  (D)elete  (W) R/O  (N)ew  (S)ettings");
+        break;
+    case SEL_NONE:
+    default:
+        osd_puts(0, FOOT_HINT,
+                 " (N)ew  (B)lank disk  (S)ettings");
+        break;
     }
 }
 
@@ -453,6 +592,24 @@ static void paint_footer_status(void)
     deck_status_dirty = 0;
 }
 
+/* Floppy drive slots (row 21). Shows the image mounted on each of the
+ * four drives, "----" when empty. */
+static void paint_floppy_status(void)
+{
+    int d, col;
+    char lbl[2];
+    osd_fill_row(21, ' ');
+    col = 1;
+    for (d = 0; d < 4; d++) {
+        const char *n = main_floppy_name(d);
+        lbl[0] = (char) ('0' + d);
+        lbl[1] = ':';
+        osd_putn(col, 21, lbl, 2);
+        osd_putn(col + 2, 21, n[0] ? n : "----", 13);
+        col += 18;
+    }
+}
+
 static int ends_with_cas(const char *name)
 {
     int n = str_len(name);
@@ -462,6 +619,26 @@ static int ends_with_cas(const char *name)
            (name[n-3] == 'C' || name[n-3] == 'c') &&
            (name[n-2] == 'A' || name[n-2] == 'a') &&
            (name[n-1] == 'S' || name[n-1] == 's');
+}
+
+/* True for a floppy disk image extension: .DSK .JV1 .JV3 .DMK
+ * (case-insensitive). Format is auto-detected at mount; for now all are
+ * served as JV1. */
+static int ext_is(const char *name, char a, char b, char c)
+{
+    int n = str_len(name);
+    if (n < 4 || name[n-4] != '.') return 0;
+    return (name[n-3] == a || name[n-3] == a + 32) &&
+           (name[n-2] == b || name[n-2] == b + 32) &&
+           (name[n-1] == c || name[n-1] == c + 32);
+}
+
+static int ends_with_floppy(const char *name)
+{
+    return ext_is(name, 'D', 'S', 'K') ||
+           ext_is(name, 'J', 'V', '1') ||
+           ext_is(name, 'J', 'V', '3') ||
+           ext_is(name, 'D', 'M', 'K');
 }
 
 /* Right-justify a u32 into [col, col+width). Caller has already
@@ -493,7 +670,7 @@ static void paint_list(void)
         if (idx >= ui_count()) continue;
 
         if (ui_is_up_entry(idx)) {
-            osd_puts(2, row, "[..] parent directory");
+            osd_puts(2, row, "(..) parent directory");
         } else {
             const entry_t *e = ui_entry(idx);
             osd_putn(2, row, e->name, 13);
@@ -503,25 +680,58 @@ static void paint_list(void)
                 osd_putu_right(17, row, e->size, 10);
             }
             osd_puts(29, row, (e->attr & AM_RDO) ? "RO" : "RW");
-            switch (e->fmt) {
-                case CAS_FMT_BASIC:   fmt_str = "BASIC";  break;
-                case CAS_FMT_SYSTEM:  fmt_str = "SYSTEM"; break;
-                case CAS_FMT_UNKNOWN: fmt_str = "?CAS";   break;
-                case CAS_FMT_NONE:
-                default:              fmt_str = "";       break;
+            /* Type column: disk images show their format (JV1/JV3/DMK),
+             * tapes show the .CAS payload kind. The fmt byte is reused
+             * for both, disambiguated here by file extension. */
+            if (ends_with_floppy(e->name)) {
+                switch (e->fmt) {
+                    case FDC_FMT_JV1: fmt_str = "JV1"; break;
+                    case FDC_FMT_JV3: fmt_str = "JV3"; break;
+                    case FDC_FMT_DMK: fmt_str = "DMK"; break;
+                    default:          fmt_str = "?DSK"; break;
+                }
+            } else {
+                switch (e->fmt) {
+                    case CAS_FMT_BASIC:   fmt_str = "BASIC";  break;
+                    case CAS_FMT_SYSTEM:  fmt_str = "SYSTEM"; break;
+                    case CAS_FMT_UNKNOWN: fmt_str = "?CAS";   break;
+                    case CAS_FMT_NONE:
+                    default:              fmt_str = "";       break;
+                }
             }
             if (fmt_str[0]) osd_puts(33, row, fmt_str);
         }
     }
 }
 
-/* Repaint everything (cheap; OSD is BRAM-backed). */
+/* Move the hardware highlight to track sel_idx, or off-screen if the
+ * selection has scrolled out of the visible window. */
+static void paint_selection(void)
+{
+    int hl_row = -1;
+    if (sel_idx >= view_top && sel_idx < view_top + LIST_LINES) {
+        hl_row = LIST_TOP + (sel_idx - view_top);
+    }
+    osd_set_selected_row(hl_row);
+}
+
+/* Light repaint for plain up/down scrolling: only the list contents,
+ * the highlight, and the context hint can change. Crucially this does
+ * NOT call osd_clear() — blanking all 1728 cells every key-repeat tick
+ * was the source of the scroll flicker, and the header/breadcrumb don't
+ * change while scrolling anyway. Each painter fully fills its own rows,
+ * so nothing stale survives. */
+static void repaint_scroll(void)
+{
+    paint_list();
+    paint_selection();
+    paint_footer_hint(selection_kind());
+}
+
+/* Repaint everything (cheap; OSD is BRAM-backed). Used for layout
+ * changes — directory moves, settings/edit overlays, mounts. */
 static void repaint(void)
 {
-    int hl_row;
-    int sel_is_cas = 0;
-    const entry_t *e;
-
     /* Settings is its own clean full-screen page — paint it and bail
      * before the file-browser layout so nothing bleeds through. */
     if (state == ST_SETTINGS) {
@@ -542,23 +752,22 @@ static void repaint(void)
     } else if (state == ST_CREATE) {
         paint_edit_box("New file name:");
         osd_set_selected_row(-1);
+    } else if (state == ST_COPY) {
+        paint_edit_box("Copy to:");
+        osd_set_selected_row(-1);
+    } else if (state == ST_NEWDISK) {
+        paint_newdisk();
+        osd_set_selected_row(-1);
+    } else if (state == ST_CONFIRM_DELETE) {
+        paint_delete_confirm();
+        osd_set_selected_row(-1);
     } else {
-        if (sel_idx >= view_top && sel_idx < view_top + LIST_LINES) {
-            hl_row = LIST_TOP + (sel_idx - view_top);
-        } else {
-            hl_row = -1;
-        }
-        osd_set_selected_row(hl_row);
+        paint_selection();
     }
 
-    if (!ui_is_up_entry(sel_idx)) {
-        e = ui_entry(sel_idx);
-        if (e && !(e->attr & AM_DIR) && ends_with_cas(e->name)) {
-            sel_is_cas = 1;
-        }
-    }
-    paint_footer_hint(sel_is_cas);
+    paint_footer_hint(selection_kind());
     paint_footer_status();
+    paint_floppy_status();
 }
 
 /* ----------------- navigation ----------------- */
@@ -721,7 +930,36 @@ static void paint_edit_box(const char *prompt)
     if (22 + edit_pos < OSD_COLS) {
         OSD_TEXT_BASE[i] = '_';
     }
-    osd_puts(20, EDIT_ROW + 2, "  [ENT] save   [BRK] cancel");
+    osd_puts(20, EDIT_ROW + 2, "  (ENT) save   (BRK) cancel");
+}
+
+/* Delete confirmation overlay. Reuses the edit-box rows so it sits in the
+ * same spot as rename/create. Mirrors the settings-page reset confirm:
+ * positive (ENT) to destroy, (BRK) to back out. */
+static void paint_delete_confirm(void)
+{
+    osd_fill_row(EDIT_ROW - 1, ' ');
+    osd_fill_row(EDIT_ROW,     ' ');
+    osd_fill_row(EDIT_ROW + 1, ' ');
+    osd_fill_row(EDIT_ROW + 2, ' ');
+    osd_puts(20, EDIT_ROW - 1, "Delete this file?");
+    osd_puts(20, EDIT_ROW,     "> ");
+    osd_puts(22, EDIT_ROW,     delete_name);
+    osd_puts(20, EDIT_ROW + 2, "  (ENT) confirm   (BRK) cancel");
+}
+
+/* Create-blank-disk overlay: pick a format with the </> keys. */
+static void paint_newdisk(void)
+{
+    osd_fill_row(EDIT_ROW - 1, ' ');
+    osd_fill_row(EDIT_ROW,     ' ');
+    osd_fill_row(EDIT_ROW + 1, ' ');
+    osd_fill_row(EDIT_ROW + 2, ' ');
+    osd_puts(20, EDIT_ROW - 1, "Create blank disk:");
+    osd_puts(20, EDIT_ROW,     "<  ");
+    osd_puts(23, EDIT_ROW,     nd_fmts[nd_sel].name);
+    osd_puts(27, EDIT_ROW,     ">   40 tracks");
+    osd_puts(20, EDIT_ROW + 2, "  (</>) format  (ENT) create  (BRK) cancel");
 }
 
 /* A clean, full-screen settings page (no file-browser bleed-through). */
@@ -751,7 +989,7 @@ static void paint_settings_page(void)
         osd_puts(4, 14, settings_confirm == 1
                  ? "Reset the TRS-80?"
                  : "Reset the WHOLE system (firmware, OSD, decks)?");
-        osd_puts(4, 15, "[ENT] confirm   [BRK] cancel");
+        osd_puts(4, 15, "(ENT) confirm   (BRK) cancel");
     }
 
     osd_fill_row(FOOT_HINT, ' ');
@@ -759,7 +997,7 @@ static void paint_settings_page(void)
         osd_puts(0, FOOT_HINT, " confirm the reset, or cancel");
     } else {
         osd_puts(0, FOOT_HINT,
-                 " arrows move  [<]/[>] change  [ENT] select  [BRK] back");
+                 " arrows move  (<)/(>) change  (ENT) select  (BRK) back");
     }
 }
 
@@ -866,6 +1104,134 @@ static void enter_create(void)
     state = ST_CREATE;
 }
 
+/* Begin a copy of the selected file: stash its source path and seed the
+ * edit box with the source basename for the destination (the user edits
+ * it to a free name in the same directory). No-op for dirs / [..]. */
+static void enter_copy(void)
+{
+    const entry_t *e;
+    int i;
+    if (ui_is_up_entry(sel_idx)) return;
+    e = ui_entry(sel_idx);
+    if (!e || (e->attr & AM_DIR) != 0) return;
+    cwd_path(e->name, copy_src, sizeof copy_src);
+    for (i = 0; i < 13 && e->name[i]; i++) edit_buf[i] = e->name[i];
+    edit_buf[i] = '\0';
+    edit_len = i;
+    edit_pos = i;
+    state = ST_COPY;
+}
+
+/* Pick the next unused BLANKnnn.DSK in the current directory. */
+static void make_default_disk_name(char *dst)
+{
+    int n, i;
+    for (n = 1; n < 999; n++) {
+        dst[0] = 'B'; dst[1] = 'L'; dst[2] = 'A'; dst[3] = 'N'; dst[4] = 'K';
+        dst[5] = '0' + ((n / 100) % 10);
+        dst[6] = '0' + ((n / 10) % 10);
+        dst[7] = '0' + (n % 10);
+        dst[8] = '.'; dst[9] = 'D'; dst[10] = 'S'; dst[11] = 'K';
+        dst[12] = '\0';
+        for (i = 0; i < entry_count; i++) {
+            int j;
+            for (j = 0; j < 12; j++) {
+                if (entries[i].name[j] != dst[j]) break;
+                if (dst[j] == '\0') break;
+            }
+            if (entries[i].name[j] == dst[j]) break;   /* match → taken */
+        }
+        if (i == entry_count) return;                  /* unused */
+    }
+}
+
+static void enter_newdisk(void)
+{
+    nd_sel = 0;
+    state  = ST_NEWDISK;
+}
+
+/* Create a blank disk of the selected format in the current directory. */
+static void commit_newdisk(void)
+{
+    char name[14];
+    char path[PATH_MAX];
+    FRESULT fr;
+    int rc;
+
+    make_default_disk_name(name);
+    cwd_path(name, path, sizeof path);
+    fr = f_open(&copy_dst_fp, path, FA_CREATE_NEW | FA_READ | FA_WRITE);
+    if (fr != FR_OK) {
+        toast(fr == FR_EXIST ? "name in use" : "create FAILED");
+        return;
+    }
+    toast("formatting...");
+    paint_footer_status();                 /* show it before the long write */
+    rc = fdc_create_blank(&copy_dst_fp, nd_fmts[nd_sel].fmt, ND_TRACKS);
+    (void) f_close(&copy_dst_fp);
+    if (rc == 0) {
+        state = ST_BROWSE;
+        read_dir();
+        toast("blank disk created");
+    } else {
+        (void) f_unlink(path);
+        toast("format FAILED");
+    }
+}
+
+/* Case-sensitive whole-string compare (8.3 names are already uppercase). */
+static int str_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Refuse to delete a file that's mounted on a cassette deck or floppy
+ * drive — pulling it out from under FatFs's open handle would corrupt the
+ * filesystem. Basenames are unique within a directory, which is all the
+ * browser can act on, so a basename match is sufficient. */
+static int name_is_mounted(const char *name)
+{
+    int d;
+    for (d = 0; d < 2; d++) {
+        if (main_deck_name(d)[0] && str_eq(main_deck_name(d), name)) return 1;
+    }
+    for (d = 0; d < FDC_NDRIVE; d++) {
+        if (main_floppy_name(d)[0] && str_eq(main_floppy_name(d), name)) return 1;
+    }
+    return 0;
+}
+
+/* Arm the delete confirmation for the selected file. No-op (with a toast)
+ * for directories, [..], or a currently-mounted image. */
+static void enter_delete(void)
+{
+    const entry_t *e = selected_filepath(delete_path, sizeof delete_path);
+    if (!e) return;                       /* dir / [..] / empty list */
+    if (name_is_mounted(e->name)) {
+        toast("eject before deleting");
+        return;
+    }
+    str_copy(delete_name, e->name, sizeof delete_name);
+    state = ST_CONFIRM_DELETE;
+}
+
+/* Carry out the armed deletion, then drop back to the browser. */
+static void commit_delete(void)
+{
+    FRESULT fr = f_unlink(delete_path);
+    state = ST_BROWSE;
+    if (fr == FR_OK) {
+        toast("deleted");
+        read_dir();
+    } else if (fr == FR_DENIED) {
+        toast("delete DENIED (R/O?)");
+    } else {
+        toast("delete FAILED");
+    }
+}
+
 /* Write the currently-selected look_mode to the OSD control register,
  * preserving osd_enable + selected_row. Live preview while the user
  * cycles through values on the settings page. */
@@ -970,35 +1336,177 @@ static void commit_create(void)
     }
 }
 
-/* Mount the selected file into the given deck. Updates deck_name[]
- * for the status footer and shows a transient toast. */
+/* Copy copy_src to the edited destination name in the current directory.
+ * Streams through cas_scan_buf; cas_scan_fp is the source, copy_dst_fp the
+ * destination (CREATE_NEW so an existing name is rejected, not clobbered). */
+static void commit_copy(void)
+{
+    char dst[PATH_MAX];
+    FRESULT fr;
+    UINT br, bw;
+
+    if (edit_len == 0) {
+        toast("name empty");
+        return;
+    }
+    edit_buf[edit_len] = '\0';
+    cwd_path(edit_buf, dst, sizeof dst);
+
+    if (str_eq(dst, copy_src)) {
+        toast("same as source");
+        return;
+    }
+    if (f_open(&cas_scan_fp, copy_src, FA_READ) != FR_OK) {
+        toast("copy: open src FAILED");
+        return;
+    }
+    fr = f_open(&copy_dst_fp, dst, FA_CREATE_NEW | FA_WRITE);
+    if (fr != FR_OK) {
+        (void) f_close(&cas_scan_fp);
+        toast(fr == FR_EXIST ? "name in use" : "copy: open dst FAILED");
+        return;
+    }
+    /* Stream the bytes. Any short write (e.g. card full) aborts and
+     * removes the partial destination so it isn't mistaken for a copy. */
+    for (;;) {
+        if (f_read(&cas_scan_fp, cas_scan_buf, sizeof cas_scan_buf, &br) != FR_OK) {
+            fr = FR_DISK_ERR;
+            break;
+        }
+        if (br == 0) { fr = FR_OK; break; }       /* EOF */
+        if (f_write(&copy_dst_fp, cas_scan_buf, br, &bw) != FR_OK || bw != br) {
+            fr = FR_DISK_ERR;
+            break;
+        }
+    }
+    (void) f_close(&cas_scan_fp);
+    (void) f_close(&copy_dst_fp);
+    if (fr == FR_OK) {
+        toast("copied");
+        leave_edit();
+        read_dir();
+    } else {
+        (void) f_unlink(dst);                     /* drop the partial copy */
+        toast("copy FAILED");
+    }
+}
+
+/* Mount the selected file into the given deck — or, if that deck
+ * already holds the selected file, eject it (the same key toggles).
+ * Updates deck_name[] for the status footer and shows a toast. */
 static void nav_mount_deck(int deck)
 {
     char path[PATH_MAX];
     const entry_t *e;
     int rc, i;
+    int eject = 0;
     int saved_sel  = sel_idx;
     int saved_view = view_top;
 
     e = selected_filepath(path, sizeof path);
     if (!e || !ends_with_cas(e->name)) return;
 
-    rc = main_mount_deck(deck, path);
-    if (rc == 0) {
-        const char *src = main_deck_name(deck);
-        for (i = 0; i < 13 && src[i]; i++) {
-            deck_name[deck][i] = src[i];
+    /* Toggle: pressing the deck's key while it already holds this file
+     * ejects it. (main_mount_deck unmounts when handed an empty path.) */
+    if (deck_name[deck][0]) {
+        eject = 1;
+        for (i = 0; i < 14; i++) {
+            if (deck_name[deck][i] != e->name[i]) { eject = 0; break; }
+            if (e->name[i] == '\0') break;
         }
-        deck_name[deck][i] = '\0';
-        if (deck == 0) toast("mounted -> deck 1");
-        else           toast("mounted -> deck 2");
-        if (osd_cfg_set_deck_name(deck, deck_name[deck]) == 2) toast("config R/O");
+    }
+
+    /* A tape may sit in only one deck at a time — refuse if the other
+     * deck already holds this file rather than double-mounting it. */
+    if (!eject) {
+        int other = deck ^ 1;
+        if (deck_name[other][0] && str_eq(deck_name[other], e->name)) {
+            toast("already in other deck");
+            return;
+        }
+    }
+
+    rc = main_mount_deck(deck, eject ? "" : path);
+    if (rc == 0) {
+        if (eject) {
+            deck_name[deck][0] = '\0';
+            if (deck == 0) toast("ejected deck 1");
+            else           toast("ejected deck 2");
+        } else {
+            const char *src = main_deck_name(deck);
+            for (i = 0; i < 13 && src[i]; i++) {
+                deck_name[deck][i] = src[i];
+            }
+            deck_name[deck][i] = '\0';
+            if (deck == 0) toast("mounted -> deck 1");
+            else           toast("mounted -> deck 2");
+        }
+        /* Persist the full path (eject clears it) so a .cas in a
+         * subdirectory re-mounts correctly on reboot. */
+        if (osd_cfg_set_deck_name(deck, eject ? "" : path) == 2) toast("config R/O");
     } else {
         if (deck == 0) toast("deck 1 mount FAILED");
         else           toast("deck 2 mount FAILED");
     }
     /* Preserve selection across the mount. Cheap belt-and-braces in
      * case any deep call path (FatFs, config save) trips a global. */
+    sel_idx       = saved_sel;
+    view_top      = saved_view;
+    deck_status_dirty = 1;
+}
+
+/* Mount the selected disk image into floppy drive `drive` (0..3) — or,
+ * if that drive already holds the selected image, eject it (same key
+ * toggles). main.c owns the per-drive name; we read it back for the
+ * toggle test and the row-21 status. */
+static void nav_mount_floppy(int drive)
+{
+    char path[PATH_MAX];
+    const entry_t *e;
+    const char *cur;
+    int rc, i;
+    int eject = 0;
+    int saved_sel  = sel_idx;
+    int saved_view = view_top;
+
+    e = selected_filepath(path, sizeof path);
+    if (!e || !ends_with_floppy(e->name)) return;
+
+    cur = main_floppy_name(drive);
+    if (cur[0]) {
+        eject = 1;
+        for (i = 0; i < 14; i++) {
+            if (cur[i] != e->name[i]) { eject = 0; break; }
+            if (e->name[i] == '\0') break;
+        }
+    }
+
+    /* A disk image may live in only one drive at a time. If it's already
+     * mounted elsewhere, refuse rather than double-mount the same file. */
+    if (!eject) {
+        int d;
+        for (d = 0; d < FDC_NDRIVE; d++) {
+            if (d == drive) continue;
+            if (main_floppy_name(d)[0] && str_eq(main_floppy_name(d), e->name)) {
+                toast("already in another drive");
+                return;
+            }
+        }
+    }
+
+    rc = main_mount_floppy(drive, eject ? "" : path);
+    if (rc == 0) {
+        /* Persist the full path so the drive re-mounts on reboot even
+         * for images in subdirectories. Report a save failure so a
+         * non-persisting mount isn't mistaken for success. */
+        int sr = osd_cfg_set_drive_name(drive, eject ? "" : path);
+        if (sr == 0)      toast(eject ? "floppy ejected" : "floppy mounted");
+        else if (sr == 2) toast("config R/O");
+        else              toast("config SAVE FAILED");
+    } else {
+        toast("floppy mount FAILED");
+    }
+
     sel_idx       = saved_sel;
     view_top      = saved_view;
     deck_status_dirty = 1;
@@ -1075,8 +1583,9 @@ static int edit_tick(unsigned int rows_lo, unsigned int rows_hi)
 
     /* Navigation keys take priority. */
     if (BIT(edge6, 0)) {           /* ENTER → commit */
-        if (state == ST_RENAME) commit_rename();
-        else                    commit_create();
+        if      (state == ST_RENAME) commit_rename();
+        else if (state == ST_COPY)   commit_copy();
+        else                         commit_create();
         return 1;
     }
     if (BIT(edge6, 2)) {           /* BREAK → cancel */
@@ -1111,8 +1620,9 @@ int osd_menu_tick(void)
     unsigned int rows_lo = KBD_ROWS_LO;
     unsigned int rows_hi = KBD_ROWS_HI;
     int dirty = 0;
+    int scroll = 0;
 
-    if (state == ST_RENAME || state == ST_CREATE) {
+    if (state == ST_RENAME || state == ST_CREATE || state == ST_COPY) {
         dirty = edit_tick(rows_lo, rows_hi);
         prev_rows_lo = rows_lo;
         prev_rows_hi = rows_hi;
@@ -1197,6 +1707,46 @@ int osd_menu_tick(void)
         return 0;
     }
 
+    if (state == ST_CONFIRM_DELETE) {
+        unsigned char row6  = row_of(rows_lo, rows_hi, 6);
+        unsigned char prev6 = row_of(prev_rows_lo, prev_rows_hi, 6);
+        unsigned char edge6 = row6 & ~prev6;
+        if (BIT(edge6, 0)) {                  /* ENTER → delete */
+            commit_delete();
+            dirty = 1;
+        } else if (BIT(edge6, 2)) {           /* BREAK → cancel */
+            state = ST_BROWSE;
+            dirty = 1;
+        }
+        prev_rows_lo = rows_lo;
+        prev_rows_hi = rows_hi;
+        if (dirty) repaint();
+        return 0;
+    }
+
+    if (state == ST_NEWDISK) {
+        unsigned char row6  = row_of(rows_lo, rows_hi, 6);
+        unsigned char prev6 = row_of(prev_rows_lo, prev_rows_hi, 6);
+        unsigned char edge6 = row6 & ~prev6;
+        if (BIT(edge6, 0)) {                  /* ENTER → create */
+            commit_newdisk();
+            dirty = 1;
+        } else if (BIT(edge6, 2)) {           /* BREAK → cancel */
+            state = ST_BROWSE;
+            dirty = 1;
+        } else if (BIT(edge6, 5)) {           /* LEFT → prev format */
+            nd_sel = (nd_sel + ND_COUNT - 1) % ND_COUNT;
+            dirty = 1;
+        } else if (BIT(edge6, 6)) {           /* RIGHT → next format */
+            nd_sel = (nd_sel + 1) % ND_COUNT;
+            dirty = 1;
+        }
+        prev_rows_lo = rows_lo;
+        prev_rows_hi = rows_hi;
+        if (dirty) repaint();
+        return 0;
+    }
+
     {
         unsigned char row6  = row_of(rows_lo, rows_hi, 6);
         unsigned char prev6 = row_of(prev_rows_lo, prev_rows_hi, 6);
@@ -1210,10 +1760,15 @@ int osd_menu_tick(void)
         unsigned char row1  = row_of(rows_lo, rows_hi, 1);
         unsigned char prev1 = row_of(prev_rows_lo, prev_rows_hi, 1);
         unsigned char edge1 = row1 & ~prev1;
+        unsigned char row0  = row_of(rows_lo, rows_hi, 0);
+        unsigned char prev0 = row_of(prev_rows_lo, prev_rows_hi, 0);
+        unsigned char edge0 = row0 & ~prev0;
 
         /* Row 6: ENTER(0) CLEAR(1) BREAK(2) UP(3) DOWN(4) LEFT(5) RIGHT(6) SPACE(7) */
-        if (key_repeat(&rep_up,   BIT(row6, 3), BIT(edge6, 3))) { nav_up();   dirty = 1; }
-        if (key_repeat(&rep_down, BIT(row6, 4), BIT(edge6, 4))) { nav_down(); dirty = 1; }
+        /* Plain scrolling takes the light (no-clear) repaint path to
+         * avoid the full-screen-blank flicker on key-repeat. */
+        if (key_repeat(&rep_up,   BIT(row6, 3), BIT(edge6, 3))) { nav_up();   scroll = 1; }
+        if (key_repeat(&rep_down, BIT(row6, 4), BIT(edge6, 4))) { nav_down(); scroll = 1; }
         if (BIT(edge6, 0)) { nav_enter(); dirty = 1; }
         if (BIT(edge6, 2)) {
             if (nav_break()) {
@@ -1223,9 +1778,20 @@ int osd_menu_tick(void)
             }
             dirty = 1;
         }
-        /* Row 4 bit 1 = '1', bit 2 = '2' → cassette mount */
-        if (BIT(edge4, 1)) { nav_mount_deck(0); dirty = 1; }
-        if (BIT(edge4, 2)) { nav_mount_deck(1); dirty = 1; }
+        /* Row 4 = digits. Keys are interpreted by the selected file's
+         * type (each handler no-ops on the wrong type): a .cas file
+         * mounts to cassette deck 1/2 on keys 1/2; a disk image mounts
+         * to floppy drive 0..3 on keys 0..3. */
+        if (BIT(edge4, 0)) { nav_mount_floppy(0); dirty = 1; }
+        if (BIT(edge4, 1)) { nav_mount_deck(0); nav_mount_floppy(1); dirty = 1; }
+        if (BIT(edge4, 2)) { nav_mount_deck(1); nav_mount_floppy(2); dirty = 1; }
+        if (BIT(edge4, 3)) { nav_mount_floppy(3); dirty = 1; }
+        /* Row 0 bit 2 = B → new blank disk */
+        if (BIT(edge0, 2)) { enter_newdisk(); dirty = 1; }
+        /* Row 0 bit 3 = C → copy */
+        if (BIT(edge0, 3)) { enter_copy();   dirty = 1; }
+        /* Row 0 bit 4 = D → delete (with confirm) */
+        if (BIT(edge0, 4)) { enter_delete(); dirty = 1; }
         /* Row 2 bit 2 = R → rename */
         if (BIT(edge2, 2)) { enter_rename(); dirty = 1; }
         /* Row 1 bit 6 = N → new file */
@@ -1241,6 +1807,8 @@ int osd_menu_tick(void)
 
     if (dirty) {
         repaint();
+    } else if (scroll) {
+        repaint_scroll();
     } else {
         paint_div++;
         if ((paint_div & 0xFu) == 0u && (toast_ttl > 0 || deck_status_dirty)) {

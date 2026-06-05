@@ -36,7 +36,7 @@ LDFLAGS := -march=rv32i -mabi=ilp32 \
            -Wl,--no-relax -Wl,--gc-sections \
            -Wl,-T,boot/link.ld
 
-OBJS := boot/boot.o main.o sd.o diskio.o cas.o osd_menu.o osd_cfg.o ff.o libc_stubs.o
+OBJS := boot/boot.o main.o sd.o diskio.o cas.o fdc.o jv1.o jv3.o dmk.o osd_menu.o osd_cfg.o ff.o libc_stubs.o
 
 ff.o: $(FATFS_SRC)/ff.c
 	$(CC) $(CFLAGS) -c -o $@ $<

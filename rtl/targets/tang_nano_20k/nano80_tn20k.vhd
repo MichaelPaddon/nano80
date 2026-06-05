@@ -180,7 +180,7 @@ architecture rtl of nano80_tn20k is
 
   signal pico_rom_en    : std_logic;
   signal pico_rom_we    : std_logic_vector(3 downto 0);
-  signal pico_rom_addr  : unsigned(12 downto 0);
+  signal pico_rom_addr  : unsigned(13 downto 0);
   signal pico_rom_din   : std_logic_vector(31 downto 0);
   signal pico_rom_dout  : std_logic_vector(31 downto 0);
 
@@ -221,6 +221,21 @@ architecture rtl of nano80_tn20k is
   signal pico_kbd_wd    : std_logic_vector(31 downto 0);
   signal pico_kbd_wstrb : std_logic_vector(3 downto 0);
   signal pico_kbd_rd    : std_logic_vector(31 downto 0);
+
+  -- Floppy (WD1791) mailbox: picorv_bus (sdram_clk) <-> u_fdc.
+  signal pico_fdc_sel   : std_logic;
+  signal pico_fdc_we    : std_logic;
+  signal pico_fdc_addr  : std_logic_vector(12 downto 2);
+  signal pico_fdc_wd    : std_logic_vector(31 downto 0);
+  signal pico_fdc_rd    : std_logic_vector(31 downto 0);
+
+  -- Floppy façade Z80-side bus: trs80_top (pix_clk) <-> u_fdc.
+  signal fdc_z_sel      : std_logic;
+  signal fdc_z_addr     : std_logic_vector(3 downto 0);
+  signal fdc_z_wr       : std_logic;
+  signal fdc_z_rd       : std_logic;
+  signal fdc_z_wdata    : std_logic_vector(7 downto 0);
+  signal fdc_z_rdata    : std_logic_vector(7 downto 0);
 
   -- Cassette signals between cas_top instances and trs80_top
   -- (sys_clk = pix_clk domain). The Z80 sees a single cas_in (bit 7
@@ -405,6 +420,10 @@ architecture rtl of nano80_tn20k is
   signal hdmi_rst_q    : std_logic_vector(7 downto 0) := (others => '0');
   signal rst_n         : std_logic;
   signal rst_q         : std_logic_vector(7 downto 0) := (others => '0');
+  -- USB-host reset: power-on / full reboot only (NOT the Z80 reset), so a
+  -- Z80 reset never wipes the keyboard's held-key state.
+  signal usb_rst_n     : std_logic;
+  signal usb_rst_q     : std_logic_vector(7 downto 0) := (others => '0');
 
   -- Button synchronisers (active-HIGH through 2 flops, pix_clk domain).
   -- Initial '0' = released; reset chain treats unknown as "released"
@@ -777,6 +796,11 @@ begin
       kbd_wdata  => pico_kbd_wd,
       kbd_wstrb  => pico_kbd_wstrb,
       kbd_rdata  => pico_kbd_rd,
+      fdc_sel    => pico_fdc_sel,
+      fdc_we     => pico_fdc_we,
+      fdc_addr   => pico_fdc_addr,
+      fdc_wdata  => pico_fdc_wd,
+      fdc_rdata  => pico_fdc_rd,
       sdram_valid => pico_sdram_valid,
       sdram_ready => pico_sdram_ready,
       sdram_addr  => pico_sdram_addr,
@@ -969,6 +993,25 @@ begin
   end process;
   rst_n <= rst_q(rst_q'high);
 
+  -- USB-host reset chain: identical to rst_n but WITHOUT the Z80-only
+  -- reset sources (S1 short-press, firmware Z80 reset). A Z80 reset must
+  -- not clear the USB host's pressed-key state, or a key held across the
+  -- reset is lost — in particular BREAK, which the boot ROM samples at
+  -- $068B (read $3840, test bit 2) microseconds after reset to drop into
+  -- Level 2 BASIC. Only power-on / full reboot resets the keyboard.
+  process(pix_clk)
+  begin
+    if rising_edge(pix_clk) then
+      if pll_lock = '0' or usb_clk_lock = '0'
+         or full_rst_req = '1' or fw_full_rst = '1' then
+        usb_rst_q <= (others => '0');
+      else
+        usb_rst_q <= usb_rst_q(usb_rst_q'high - 1 downto 0) & '1';
+      end if;
+    end if;
+  end process;
+  usb_rst_n <= usb_rst_q(usb_rst_q'high);
+
   -- OSD trigger (active-high), edge-detected by kbd_mirror in firmware.
   osd_button <= btn_s2_sync(1);
 
@@ -1077,7 +1120,36 @@ begin
       ram_din       => z80_ram_din,
       ram_dout      => z80_ram_dout,
       ram_wait_n    => z80_ram_wait_n,
+      fdc_z_sel     => fdc_z_sel,
+      fdc_z_addr    => fdc_z_addr,
+      fdc_z_wr      => fdc_z_wr,
+      fdc_z_rd      => fdc_z_rd,
+      fdc_z_wdata   => fdc_z_wdata,
+      fdc_z_rdata   => fdc_z_rdata,
       cpu_halt      => open
+    );
+
+  -- Floppy (WD1791) controller. One façade for all 4 drives: the Z80
+  -- side (pix_clk) presents the WD179x registers at $37E0-3/$37EC-F;
+  -- the PicoRV32 side (sdram_clk) is the firmware mailbox at 0x60000.
+  u_fdc : entity work.fdc_wd1791
+    port map (
+      sys_clk    => pix_clk,
+      sys_rst_n  => rst_n,
+      z_sel      => fdc_z_sel,
+      z_addr     => fdc_z_addr,
+      z_wr       => fdc_z_wr,
+      z_rd       => fdc_z_rd,
+      z_wdata    => fdc_z_wdata,
+      z_rdata    => fdc_z_rdata,
+      z_intrq    => open,
+      pico_clk   => sdram_clk,
+      pico_rst_n => sdram_rst_n,
+      p_sel      => pico_fdc_sel,
+      p_we       => pico_fdc_we,
+      p_addr     => pico_fdc_addr,
+      p_wdata    => pico_fdc_wd,
+      p_rdata    => pico_fdc_rd
     );
 
   -- ----------------------------------------------------------------
@@ -1231,7 +1303,7 @@ begin
   u_usb : entity work.usb_hid_host_wrap
     port map (
       usb_clk         => usb_clk,
-      usb_rst_n       => rst_n,
+      usb_rst_n       => usb_rst_n,
       usb_dm_i        => usb_dm_i,
       usb_dp_i        => usb_dp_i,
       usb_dm_o        => usb_dm_o,

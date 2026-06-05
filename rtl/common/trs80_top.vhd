@@ -82,6 +82,21 @@ entity trs80_top is
     ram_dout      : in  std_logic_vector(7 downto 0);
     ram_wait_n    : in  std_logic := '1';
 
+    -- Floppy (WD1791) façade Z80-side bus. The disk registers are
+    -- decoded here from the memory-mapped iostub range ($37E0–$37E3
+    -- drive-select latch, $37EC–$37EF FDC registers); the façade itself
+    -- (and its PicoRV32-domain mailbox) is instantiated upstream.
+    --   fdc_z_sel   — '1' while the Z80 addresses an FDC register
+    --   fdc_z_addr  — cpu_a(3:0) (which register)
+    --   fdc_z_wr/rd — 1-cycle write/read strobes (cpu_clk_en-gated)
+    --   fdc_z_rdata — combinational read data, muxed onto cpu_di
+    fdc_z_sel     : out std_logic;
+    fdc_z_addr    : out std_logic_vector(3 downto 0);
+    fdc_z_wr      : out std_logic;
+    fdc_z_rd      : out std_logic;
+    fdc_z_wdata   : out std_logic_vector(7 downto 0);
+    fdc_z_rdata   : in  std_logic_vector(7 downto 0) := x"FF";
+
     -- Status outputs
     cpu_halt      : out std_logic
   );
@@ -109,6 +124,9 @@ architecture rtl of trs80_top is
   signal sel_vram    : std_logic;
   signal sel_kbd     : std_logic;
   signal sel_iostub  : std_logic;
+  signal sel_fdc     : std_logic;
+  signal fdc_wr_pulse : std_logic;
+  signal fdc_rd_pulse : std_logic;
 
   -- Memory data outputs
   signal rom_dout    : std_logic_vector(7 downto 0);
@@ -145,6 +163,17 @@ architecture rtl of trs80_top is
   -- deck-select read-back at 0x37E4).
   signal iostub_dout : std_logic_vector(7 downto 0);
 
+  -- Expansion-Interface ~40 Hz real-time-clock heartbeat. The EI OR's
+  -- this onto the Z80 maskable INT; the DOS hooks RST 38 ($0038 →
+  -- JP $4012) and uses the tick for disk-motor timing. Without it the
+  -- DOS's "wait for the drive to spin up" never completes → DEVICE NOT
+  -- AVAILABLE. The pending flag is reported in bit 7 of the interrupt
+  -- latch ($37E0 read) and cleared when the Z80 reads that address.
+  constant HB_PERIOD : integer := 1856250;  -- 74.25 MHz / 40 Hz
+  signal hb_cnt      : unsigned(20 downto 0) := (others => '0');
+  signal rtc_pending : std_logic := '0';
+  signal cpu_int_n   : std_logic := '1';
+
 begin
 
   cpu_addr_u <= unsigned(cpu_a);
@@ -165,7 +194,7 @@ begin
       CLK_n   => sys_clk,
       CLKEN   => cpu_clk_en,
       WAIT_n  => ram_wait_n,
-      INT_n   => '1',
+      INT_n   => cpu_int_n,
       NMI_n   => '1',
       BUSRQ_n => '1',
       M1_n    => cpu_m1_n,
@@ -192,6 +221,27 @@ begin
   sel_ram    <= '1' when in_range(cpu_addr_u, RAM_BASE,  RAM_SIZE)  else '0';
   sel_iostub <= '1' when (cpu_addr_u >= IOSTUB_LO and cpu_addr_u <= IOSTUB_HI)
                 else '0';
+
+  -- Floppy register decode: $37E0–$37E3 (drive-select latch) and
+  -- $37EC–$37EF (WD1791 registers). $37E4–$37EB stay with the cassette
+  -- deck-select latch and open bus. cpu_a(3:2)="00" → 37E0-3,
+  -- "11" → 37EC-F.
+  sel_fdc <= '1' when cpu_a(15 downto 4) = x"37E"
+                      and (cpu_a(3 downto 2) = "00" or cpu_a(3 downto 2) = "11")
+             else '0';
+
+  fdc_wr_pulse <= '1' when sel_fdc = '1' and cpu_mreq_n = '0' and
+                           cpu_wr_n = '0' and cpu_clk_en = '1'
+                  else '0';
+  fdc_rd_pulse <= '1' when sel_fdc = '1' and cpu_mreq_n = '0' and
+                           cpu_rd_n = '0' and cpu_clk_en = '1'
+                  else '0';
+
+  fdc_z_sel   <= sel_fdc;
+  fdc_z_addr  <= cpu_a(3 downto 0);
+  fdc_z_wr    <= fdc_wr_pulse;
+  fdc_z_rd    <= fdc_rd_pulse;
+  fdc_z_wdata <= cpu_do;
 
   -- ----------------------------------------------------------------
   -- ROM (Level 2, 12K)
@@ -270,7 +320,13 @@ begin
   -- ones elsewhere (matches the open-bus convention the rest of the
   -- iostub range uses). Everything else in 0x37E0..0x37FF returns
   -- 0xFF as before.
-  iostub_dout <= "1111111" & deck_sel_r when cpu_a = x"37E4"
+  -- $37E0 read = EI interrupt-status latch (bit 7 = RTC heartbeat). It
+  -- shares the address with the FDC drive-select latch, which is
+  -- write-only, so reads come here. Other FDC reads ($37E1-3 intrq,
+  -- $37EC-F registers) fall through to the FDC.
+  iostub_dout <= (rtc_pending & "0000000")   when cpu_a = x"37E0"
+                 else fdc_z_rdata            when sel_fdc = '1'
+                 else "1111111" & deck_sel_r when cpu_a = x"37E4"
                  else x"FF";
 
   process(cpu_iorq_n, cpu_mreq_n,
@@ -344,6 +400,34 @@ begin
     end if;
   end process;
   cas_deck_sel <= deck_sel_r;
+
+  -- EI real-time-clock heartbeat (~40 Hz) → Z80 maskable interrupt.
+  -- Free-running real-time counter sets rtc_pending each period; the
+  -- Z80's ISR (RST 38 → JP $4012, the DOS hook) reads $37E0 to clear
+  -- it. INT_n is held low while pending so the Z80 takes it once
+  -- interrupts are enabled.
+  process(sys_clk)
+  begin
+    if rising_edge(sys_clk) then
+      if rst_n = '0' then
+        hb_cnt      <= (others => '0');
+        rtc_pending <= '0';
+      else
+        if hb_cnt = to_unsigned(HB_PERIOD - 1, hb_cnt'length) then
+          hb_cnt      <= (others => '0');
+          rtc_pending <= '1';
+        else
+          hb_cnt <= hb_cnt + 1;
+        end if;
+        -- Reading the interrupt latch ($37E0) clears the heartbeat.
+        if cpu_mreq_n = '0' and cpu_rd_n = '0' and cpu_clk_en = '1'
+           and cpu_a = x"37E0" then
+          rtc_pending <= '0';
+        end if;
+      end if;
+    end if;
+  end process;
+  cpu_int_n <= not rtc_pending;
 
   u_dac : entity work.cassette_dac
     port map (

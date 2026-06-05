@@ -3,7 +3,7 @@
  *
  * Memory layout matches `rtl/common/soc/picorv_bus.vhd`:
  *
- *   BOOT   0x00000000 – 0x00007FFF   32 KB BRAM (read/write, initialised
+ *   BOOT   0x00000000 – 0x0000BFFF   48 KB BRAM (read/write, initialised
  *                                    from the bitstream). Holds .boot,
  *                                    .text, .rodata, .data, .bss AND the
  *                                    stack — firmware runs entirely from
@@ -26,15 +26,17 @@
 
 MEMORY
 {
-    BOOT  (rwx) : ORIGIN = 0x00000000, LENGTH = 32K
+    BOOT  (rwx) : ORIGIN = 0x00000000, LENGTH = 48K
     SDRAM (rwx) : ORIGIN = 0x10000000, LENGTH = 8M
 }
 
 ENTRY(_start)
 
-/* Stack lives at the top of BRAM. Stack grows down. With ~24 KB of
- * code/rodata + ~6 KB of bss, the remaining ~2 KB is plenty for the
- * shallow call depth of cas_pump + osd_menu_tick. */
+/* Stack lives at the top of BRAM. Stack grows down. The region was
+ * grown from 32 KB to 48 KB on 2026-06-04 to fit the JV3/DMK disk-format
+ * readers (~2.7 KB of extra code); with ~31 KB of code/rodata/data +
+ * ~3 KB of bss, the remaining ~14 KB is ample stack for the shallow call
+ * depth of cas_pump + osd_menu_tick + the FatFs disk paths. */
 PROVIDE(STACKTOP = ORIGIN(BOOT) + LENGTH(BOOT));
 
 SECTIONS
@@ -87,6 +89,22 @@ SECTIONS
         *(.sbss.*)
         *(COMMON)
     } > BOOT
+
+    /*
+     * Off-chip scratch (Lever A). Large OSD-only buffers live in free
+     * SDRAM (the first MB, below the Z80's 48 KB user RAM at SDRAM
+     * offset 0x100000) instead of eating the scarce BRAM that also
+     * holds the stack. NOLOAD: occupies address space only — not in
+     * boot.bin, never zeroed by the stub, so everything placed here
+     * MUST be written before it is read (entries[]/scratch buffers
+     * are). Safe re: SDRAM arbitration because these are touched only
+     * while the OSD is open, never during cassette/disk streaming.
+     */
+    .sdram_bss (NOLOAD) : ALIGN(8)
+    {
+        *(.sdram_bss)
+        *(.sdram_bss.*)
+    } > SDRAM
 
     /*
      * Symbols the boot stub uses to drive its copy loop. With the new

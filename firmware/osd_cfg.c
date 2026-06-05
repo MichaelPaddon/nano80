@@ -10,16 +10,30 @@
 
 /* Implemented in main.c. */
 extern int main_mount_deck(int deck, const char *path);
+extern int main_mount_floppy(int drive, const char *path);
 
 #define CFG_PATH         "/nano80.cfg"
-#define CFG_BUF_SIZE     320
+#define CFG_BUF_SIZE     768
 #define DECK_NAME_LEN    14
+/* Floppy drives store the FULL path (e.g. /DSK/FOO.DSK), not just a
+ * basename, so images in subdirectories re-mount correctly on reboot. */
+#define DRIVE_PATH_LEN   64
+#define FDC_NDRIVE       4
+
+/* Park the config scratch buffer in SDRAM rather than BRAM (Lever A —
+ * see firmware/boot/link.ld). Config load/save is OSD-only, written
+ * before read, and off the streaming hot path. */
+#define SDRAM_SCRATCH  __attribute__((section(".sdram_bss")))
 
 /* Cached state mirroring the file contents. Updated on load and
  * before every save; the menu writes via the public setters below. */
 static int  cached_look_idx = 1;     /* GREEN default */
-static char cached_deck1[DECK_NAME_LEN] = "AUTOLOAD.CAS";
-static char cached_deck2[DECK_NAME_LEN] = "";
+/* Decks and drives both store the FULL path so images in subdirectories
+ * survive a reboot. Default empty — nothing is mounted unless explicitly
+ * bound via the OSD (no hardcoded AUTOLOAD.CAS / BOOT.DSK). */
+static char cached_deck1[DRIVE_PATH_LEN] = "";
+static char cached_deck2[DRIVE_PATH_LEN] = "";
+static char cached_drive[FDC_NDRIVE][DRIVE_PATH_LEN] = { {0}, {0}, {0}, {0} };
 
 /* FIL is ~600 bytes; buf is 320. Both are huge on the boot-ROM stack
  * (which has ~1 KB to share with every nested FatFs call). Keep them
@@ -28,7 +42,7 @@ static char cached_deck2[DECK_NAME_LEN] = "";
  * doesn't blow past .bss and corrupt the entry cache. Load and save
  * never run concurrently. */
 static FIL  shared_fp;
-static char shared_buf[CFG_BUF_SIZE];
+static char shared_buf[CFG_BUF_SIZE] SDRAM_SCRATCH;
 
 /* Small helpers — keep static so they don't bloat boot.bin. */
 static int str_match(const char *a, const char *b)
@@ -47,19 +61,6 @@ static void str_copy(char *dst, const char *src, int max)
     dst[i] = '\0';
 }
 
-/* Form the cwd-relative absolute path from a leading-slash root + basename. */
-static int make_abs(char *dst, int max, const char *name)
-{
-    int n = 0;
-    int i = 0;
-    if (n < max - 1) dst[n++] = '/';
-    while (i < max - 1 - n && name[i]) {
-        dst[n + i] = name[i];
-        i++;
-    }
-    dst[n + i] = '\0';
-    return n + i;
-}
 
 /* Parse one whole line at `p`. Splits on '=' into key/value (modifies
  * the buffer with nulls). Returns the next-line start (past the
@@ -95,8 +96,6 @@ int osd_cfg_load(void)
     char *p;
     char *key;
     char *val;
-    char  abs_path[2 + DECK_NAME_LEN];
-    int   n;
 
     fr = f_open(&shared_fp, CFG_PATH, FA_READ);
     if (fr != FR_OK) return 1;
@@ -121,18 +120,19 @@ int osd_cfg_load(void)
                 cached_look_idx = bits_to_idx[val[0] - '0'];
             }
         } else if (str_match(key, "deck1")) {
-            str_copy(cached_deck1, val, DECK_NAME_LEN);
-            if (cached_deck1[0]) {
-                n = make_abs(abs_path, sizeof abs_path, cached_deck1);
-                (void) n;
-                (void) main_mount_deck(0, abs_path);
-            }
+            str_copy(cached_deck1, val, DRIVE_PATH_LEN);
+            if (cached_deck1[0]) (void) main_mount_deck(0, cached_deck1);
         } else if (str_match(key, "deck2")) {
-            str_copy(cached_deck2, val, DECK_NAME_LEN);
-            if (cached_deck2[0]) {
-                n = make_abs(abs_path, sizeof abs_path, cached_deck2);
-                (void) n;
-                (void) main_mount_deck(1, abs_path);
+            str_copy(cached_deck2, val, DRIVE_PATH_LEN);
+            if (cached_deck2[0]) (void) main_mount_deck(1, cached_deck2);
+        } else if (key[0] == 'd' && key[1] == 'r' && key[2] == 'i' &&
+                   key[3] == 'v' && key[4] == 'e' &&
+                   key[5] >= '0' && key[5] <= '3' && key[6] == '\0') {
+            /* Value is a full path (leading '/'); mount it as-is. */
+            int d = key[5] - '0';
+            str_copy(cached_drive[d], val, DRIVE_PATH_LEN);
+            if (cached_drive[d][0]) {
+                (void) main_mount_floppy(d, cached_drive[d]);
             }
         }
     }
@@ -163,6 +163,20 @@ int osd_cfg_save(void)
     for (k = 0; cached_deck2[k] && n < CFG_BUF_SIZE - 1; k++) shared_buf[n++] = cached_deck2[k];
     shared_buf[n++] = '\n';
 
+    /* drive0=..drive3= — floppy mounts. */
+    {
+        int d;
+        for (d = 0; d < FDC_NDRIVE; d++) {
+            static const char dv[] = "drive";
+            for (k = 0; dv[k] && n < CFG_BUF_SIZE - 1; k++) shared_buf[n++] = dv[k];
+            if (n < CFG_BUF_SIZE - 1) shared_buf[n++] = (char) ('0' + d);
+            if (n < CFG_BUF_SIZE - 1) shared_buf[n++] = '=';
+            for (k = 0; cached_drive[d][k] && n < CFG_BUF_SIZE - 1; k++)
+                shared_buf[n++] = cached_drive[d][k];
+            if (n < CFG_BUF_SIZE - 1) shared_buf[n++] = '\n';
+        }
+    }
+
     fr = f_open(&shared_fp, CFG_PATH, FA_CREATE_ALWAYS | FA_WRITE);
     if (fr != FR_OK) return (fr == FR_DENIED) ? 2 : 1;
     fr = f_write(&shared_fp, shared_buf, (UINT) n, &bw);
@@ -178,14 +192,25 @@ int osd_cfg_set_look_idx(int idx)
     return osd_cfg_save();
 }
 
-int osd_cfg_set_deck_name(int deck, const char *name)
+/* `path` is the full path to the .cas image (e.g. /TAPES/FOO.CAS), or
+ * "" to clear the deck. */
+int osd_cfg_set_deck_name(int deck, const char *path)
 {
     if (deck < 0 || deck > 1) return -1;
     if (deck == 0) {
-        str_copy(cached_deck1, name ? name : "", DECK_NAME_LEN);
+        str_copy(cached_deck1, path ? path : "", DRIVE_PATH_LEN);
     } else {
-        str_copy(cached_deck2, name ? name : "", DECK_NAME_LEN);
+        str_copy(cached_deck2, path ? path : "", DRIVE_PATH_LEN);
     }
+    return osd_cfg_save();
+}
+
+/* `path` is the full path to the image (e.g. /DSK/FOO.DSK), or "" to
+ * clear the drive. */
+int osd_cfg_set_drive_name(int drive, const char *path)
+{
+    if (drive < 0 || drive >= FDC_NDRIVE) return -1;
+    str_copy(cached_drive[drive], path ? path : "", DRIVE_PATH_LEN);
     return osd_cfg_save();
 }
 

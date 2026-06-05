@@ -87,7 +87,7 @@ firmware:
 $(FIRMWARE_BIN): firmware ;
 
 $(BOOT_INIT): $(FIRMWARE_BIN) tools/bin2vhd.py
-	python3 tools/bin2vhd.py --name boot_rom_init --depth 8192 \
+	python3 tools/bin2vhd.py --name boot_rom_init --depth 12288 \
 	    $(FIRMWARE_BIN) $(BOOT_INIT)
 
 boot: $(BOOT_INIT)

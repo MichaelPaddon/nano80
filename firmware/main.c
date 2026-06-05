@@ -2,8 +2,9 @@
  * nano80 firmware. On boot:
  *   1. Sets look_mode = GREEN via the OSD control register (the
  *      hardware no longer hardcodes a default; firmware owns it).
- *   2. Mounts the SD, opens AUTOLOAD.CAS so the first CLOAD just
- *      works (Phase 3 will replace this with config-driven mounts).
+ *   2. Mounts the SD and restores all cassette/floppy mounts from
+ *      /nano80.cfg. No images are hardcoded — nothing is mounted unless
+ *      the config binds it (set up via the OSD).
  *   3. Enters an event loop that:
  *        - polls kbd_mirror for S2 / Shift+0 events and toggles OSD;
  *        - while the OSD is open, paints a status banner with the
@@ -16,11 +17,12 @@
  * LED encoding:
  *   LED2 — boot stub done (sticky).
  *   LED3 — main() reached (sticky).
- *   LED4 — AUTOLOAD.CAS opened (mount + open OK).
+ *   LED4 — a cassette image is mounted on deck 0 (from config).
  *   LED5 — cassette motor LIVE (wired in top to cas_motor_z80).
  */
 
 #include "cas.h"
+#include "fdc.h"
 #include "ff.h"
 #include "sd.h"
 #include "osd_menu.h"
@@ -52,6 +54,11 @@ static FATFS fs;
 static FIL   fp[2];                /* one open .CAS handle per deck */
 static int   fp_open[2] = { 0, 0 };
 
+/* Floppy drive image handles (drives 0..3). Slice 1 hardcode-mounts a
+ * single JV1 image to drive 0 until the OSD wires up drive mounting. */
+static FIL   fdc_fp[FDC_NDRIVE];
+static int   fdc_open[FDC_NDRIVE] = { 0, 0, 0, 0 };
+
 /* Basename of the file actually mounted on each deck (the part after
  * the last '/'), or "" when the deck is empty. This is the single
  * source of truth for the OSD footer — the config cache only records
@@ -59,11 +66,21 @@ static int   fp_open[2] = { 0, 0 };
  * open). */
 static char  mounted_name[2][14] = { { 0 }, { 0 } };
 
+/* Basename mounted on each floppy drive (0..3), or "" when empty. */
+static char  floppy_name[FDC_NDRIVE][14] = { { 0 }, { 0 }, { 0 }, { 0 } };
+
 const char *main_deck_name(int d);
 const char *main_deck_name(int d)
 {
     if (d < 0 || d >= 2) return "";
     return mounted_name[d];
+}
+
+const char *main_floppy_name(int d);
+const char *main_floppy_name(int d)
+{
+    if (d < 0 || d >= FDC_NDRIVE) return "";
+    return floppy_name[d];
 }
 
 static void led_set(unsigned int bit)
@@ -134,6 +151,54 @@ int main_mount_deck(int d, const char *path)
     return 0;
 }
 
+/* Mount the image at `path` into floppy drive `d` (0..3), or eject when
+ * `path` is empty. Closes any previously-mounted image first. Returns 0
+ * on success, non-zero on FatFs error. */
+int main_mount_floppy(int d, const char *path);
+int main_mount_floppy(int d, const char *path)
+{
+    const char *base;
+    const char *q;
+    int i;
+
+    int wp;
+
+    if (d < 0 || d >= FDC_NDRIVE) return -1;
+    if (fdc_open[d]) {
+        (void) f_close(&fdc_fp[d]);
+        fdc_open[d] = 0;
+        fdc_unmount(d);
+    }
+    floppy_name[d][0] = '\0';
+    if (!path || !path[0]) {                      /* eject only */
+        fdc_set_wp(d, 1);                         /* empty drive = protected */
+        return 0;
+    }
+    /* Prefer a writable mount; fall back to read-only (and flag write
+     * protect) when the file/card is read-only. */
+    if (f_open(&fdc_fp[d], path, FA_READ | FA_WRITE) == FR_OK) {
+        wp = 0;
+    } else if (f_open(&fdc_fp[d], path, FA_READ) == FR_OK) {
+        wp = 1;
+    } else {
+        return 1;
+    }
+    fdc_open[d] = 1;
+    fdc_mount(d, &fdc_fp[d]);
+    /* Also honour any in-image write-protect flag (e.g. a DMK marked
+     * read-only) so a pristine image can't be modified even when the SD
+     * file is writable. */
+    if (fdc_image_wp(d)) wp = 1;
+    fdc_set_wp(d, wp);
+    base = path;
+    for (q = path; *q; q++) {
+        if (*q == '/') base = q + 1;
+    }
+    for (i = 0; i < 13 && base[i]; i++) floppy_name[d][i] = base[i];
+    floppy_name[d][i] = '\0';
+    return 0;
+}
+
 /* Preserve the current look_mode (= main-screen colour) on OSD
  * open/close. The settings page may live-update look_mode while the
  * OSD is open; outside the OSD the user's chosen look stays. */
@@ -167,13 +232,15 @@ void main(void)
     (void) KBD_EVENTS;
 
     if (f_mount(&fs, "", 1) == FR_OK) {
-        int cfg_rc = osd_cfg_load();
-        if (cfg_rc == 1) {
-            /* No /nano80.cfg yet — fall back to the legacy AUTOLOAD
-             * default so first-boot UX still works. The first OSD
-             * save will create the config file. */
-            (void) main_mount_deck(0, "/AUTOLOAD.CAS");
-        }
+        /* All cassette decks and floppy drives are mounted entirely from
+         * /nano80.cfg (deck1/2, drive0..3) by osd_cfg_load() — there are
+         * no hardcoded default images. Nothing in the config = nothing
+         * mounted; the box boots whatever (if anything) is bound to
+         * floppy drive 0, and BREAK drops to BASIC when no disk is present.
+         * osd_cfg_load runs before the event loop, so the Z80's first
+         * drive-0 read — which blocks on DRQ until firmware serves it —
+         * always finds the disk already mounted. */
+        (void) osd_cfg_load();
         if (fp_open[0]) {
             led_set(LED4_BIT);
         }
@@ -185,6 +252,11 @@ void main(void)
 
     for (;;) {
         unsigned int toggle;
+
+        /* Service floppy sector requests every iteration — the Z80 may
+         * hit the disk whether or not the OSD is open. */
+        fdc_service();
+
         events = KBD_EVENTS;
         /* S2 always toggles the OSD; Shift+0 only when enabled (volatile,
          * defaults on). When disabled, Shift+0 falls through to BASIC. */

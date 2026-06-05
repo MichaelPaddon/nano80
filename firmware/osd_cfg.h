@@ -10,6 +10,10 @@
  *                      #                    10 WHITE / 11 AMBER)
  *   deck1=AUTOLOAD.CAS # 8.3 basename; empty value = unmounted
  *   deck2=
+ *   drive0=LDOS.DSK    # floppy drive 0..3 image; empty = unmounted
+ *   drive1=
+ *   drive2=
+ *   drive3=
  *
  * Unknown keys and malformed lines are silently skipped.
  */
@@ -31,6 +35,7 @@ int osd_cfg_save(void);
  * back to the menu via the return code. */
 int osd_cfg_set_look_idx(int idx);
 int osd_cfg_set_deck_name(int deck, const char *name);
+int osd_cfg_set_drive_name(int drive, const char *name);
 
 /* Inverse: query the cached look_idx loaded at boot, so osd_menu
  * can initialise its on-screen state to match. */
